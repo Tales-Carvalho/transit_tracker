@@ -1,0 +1,28 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    depends_on:
+      - db
+    links:
+      - db
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./static:/root/static:ro
+    environment:
+      - TZ=America/Edmonton
+  db:
+    build:
+      context: .
+      dockerfile: docker/gtfs_db.Dockerfile
+    container_name: db
+    environment:
+      - MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1
+      - MARIADB_DATABASE=gtfs_db
+      - MARIADB_USER=gtfs_user
+      - MARIADB_PASSWORD=gtfs
+    # volumes:
+    #   - ./database:/var/lib/mysql
+

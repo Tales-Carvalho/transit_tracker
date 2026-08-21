@@ -31,6 +31,7 @@ const (
 
 type TrackerConfig struct {
 	ServerPort                        int          `json:"server_port"`
+	TimezoneLocation                  string       `json:"tz_location"`
 	GtfsDbURI                         string       `json:"gtfs_db_uri"`
 	GtfsRtEndpointURI                 string       `json:"gtfs_rt_uri"`
 	WeatherEndpointURI                string       `json:"weather_uri"`
@@ -84,6 +85,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("Error while loading config: %v", err)
 	}
+	timeLocation, err := time.LoadLocation(config.TimezoneLocation)
+	if err != nil {
+		log.Fatalf("Error loading timezone: %v", err)
+	}
 	mux := http.NewServeMux()
 
 	mux.Handle("/", http.FileServer(http.Dir("./static")))
@@ -94,7 +99,7 @@ func main() {
 		if r.Method != http.MethodGet {
 			return
 		}
-		text, err := getTrackerText(config, &caches)
+		text, err := getTrackerText(config, timeLocation, &caches)
 		if err != nil {
 			log.Println(err.Error())
 			w.WriteHeader(http.StatusInternalServerError)
@@ -124,7 +129,7 @@ func loadConfig(configFilepath string) (*TrackerConfig, error) {
 	return config, nil
 }
 
-func getTrackerText(config *TrackerConfig, caches *TrackerCaches) (string, error) {
+func getTrackerText(config *TrackerConfig, timeLocation *time.Location, caches *TrackerCaches) (string, error) {
 	// TODO: getting scheduled trips and getting trip updates are parallelizable
 	tripsMap, err := getScheduledTrips(config.GtfsDbURI, config.TripConfigs, &caches.ScheduledTrips)
 	if err != nil {
@@ -155,7 +160,7 @@ func getTrackerText(config *TrackerConfig, caches *TrackerCaches) (string, error
 		}
 	}
 	var trackerTextBuilder strings.Builder
-	trackerTextBuilder.WriteString(formatTrackerTitle(*temperature))
+	trackerTextBuilder.WriteString(formatTrackerTitle(*temperature, timeLocation))
 	trackerTextBuilder.WriteRune('\n')
 	trackerTextBuilder.WriteString(formatTrackerHeader(config.DestinationName))
 	trackerTextBuilder.WriteRune('\n')
@@ -195,9 +200,9 @@ func filterTrips(tripsMap *TripsMap, minimumTimeLeftMinutes int, numberOfTrips i
 	return trips[firstIndex:lastIndex]
 }
 
-func formatTrackerTitle(currentTemperature float64) string {
+func formatTrackerTitle(currentTemperature float64, location *time.Location) string {
 	return fmt.Sprintf("    %s  %3.1f°C  ",
-		time.Now().Format("15:04"),
+		time.Now().In(location).Format("15:04"),
 		currentTemperature,
 	)
 }

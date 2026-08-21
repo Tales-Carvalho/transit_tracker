@@ -11,6 +11,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -a -o main .
 FROM alpine:latest
 WORKDIR /root/
 # Copy the built binary from the 'builder' stage
+RUN apk add --no-cache tzdata
 COPY --from=builder /app/main .
 EXPOSE 8080
 CMD ["./main"]

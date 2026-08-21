@@ -1,5 +1,6 @@
 {
   "server_port": 8080,
+  "tz_location": "America/...",
   "gtfs_db_uri": "https://.../gtfs.zip",
   "gtfs_rt_uri": "http://.../tripupdate/tripupdates.pb",
   "weather_uri": "https://api.weather.gc.ca/collections/citypageweather-realtime/items?f=json&lang=en-CA&identifier=...",

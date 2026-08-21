@@ -8,5 +8,3 @@ services:
     volumes:
       - ./static:/root/static:ro
       - ./config.json:/root/config.json:ro
-    environment:
-      - TZ=America/Edmonton

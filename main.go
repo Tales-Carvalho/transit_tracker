@@ -165,7 +165,7 @@ func getTrackerText(config *TrackerConfig, timeLocation *time.Location, caches *
 	trackerTextBuilder.WriteString(formatTrackerHeader(config.DestinationName))
 	trackerTextBuilder.WriteRune('\n')
 	for i, trackerRowData := range trackerRows {
-		trackerTextBuilder.WriteString(formatTrackerRow(trackerRowData))
+		trackerTextBuilder.WriteString(formatTrackerRow(trackerRowData, timeLocation))
 		if i < len(trackerRows)-1 {
 			trackerTextBuilder.WriteRune('\n')
 		}
@@ -211,7 +211,7 @@ func formatTrackerHeader(destination string) string {
 	return fmt.Sprintf("bus   departure @%-4s", destination)
 }
 
-func formatTrackerRow(trackerRowData TrackerRowData) string {
+func formatTrackerRow(trackerRowData TrackerRowData, location *time.Location) string {
 	var approximateSymbol string = " "
 	if trackerRowData.IsApproximate {
 		approximateSymbol = "~"
@@ -229,8 +229,8 @@ func formatTrackerRow(trackerRowData TrackerRowData) string {
 		trackerRowData.RouteID,
 		approximateSymbol,
 		math.Min(math.Round(trackerRowData.TimeLeftForDeparture.Minutes()), 99),
-		trackerRowData.DepartureTime.Format("15:04"),
-		trackerRowData.ArrivalTime.Format("15:04"),
+		trackerRowData.DepartureTime.In(location).Format("15:04"),
+		trackerRowData.ArrivalTime.In(location).Format("15:04"),
 	)
 }
 

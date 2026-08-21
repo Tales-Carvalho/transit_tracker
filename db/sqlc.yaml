@@ -1,9 +1,0 @@
-version: "2"
-sql:
-- engine: "mysql" # Or "postgresql", "sqlite"
-  queries: "query.sql"
-  schema: "schema.sql"
-  gen:
-    go:
-      package: "gtfsdb" # The Go package name for generated code
-      out: "gtfsdb"    # Output directory for the generated Go files

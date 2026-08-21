@@ -1,53 +1,55 @@
 package main
 
 import (
-	"context"
-	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MobilityData/gtfs-realtime-bindings/golang/gtfs"
-	_ "github.com/go-sql-driver/mysql"
 	"google.golang.org/protobuf/proto"
-
-	"github.com/Tales-Carvalho/transit_tracker/db/gtfsdb"
 )
 
-// TODO: cutoff the daily base timetable at 4AM instead of 12AM
+const (
+	configFilepath               = "config.json"
+	dataDirFilepath              = "data"
+	timetableCutoffTime          = "04:00:00"
+	realtimeUpdatesTtl           = time.Duration(30) * time.Second
+	temperatureTtl               = time.Duration(5) * time.Minute
+	approximateTimeThreshold     = time.Duration(2) * time.Minute
+	scheduledTripsBackupFilename = "scheduled_trips_backup.json"
+)
 
-const gtfsRtUrl = "http://gtfs.edmonton.ca/tmgtfsrealtimewebservice/tripupdate/tripupdates.pb"
-
-// const dbConnStr = "gtfs_user:@unix(/run/mysqld/mysqld.sock)/gtfs_ets?parseTime=true"
-
-const dbConnStr = "gtfs_user:gtfs@tcp(db:3306)/gtfs_db?parseTime=true"
-
-const tripUpdatesExpiration = time.Duration(30 * time.Second)
-
-const ServerPort = 8080
-
-func main() {
-
-	mux := http.NewServeMux()
-
-	mux.Handle("/", http.FileServer(http.Dir("./static")))
-	mux.Handle("/next_buses", &getNextBusesHandler{})
-
-	log.Println("Server open in port", ServerPort)
-	http.ListenAndServe(":"+strconv.Itoa(ServerPort), mux)
+type TrackerConfig struct {
+	ServerPort                        int          `json:"server_port"`
+	GtfsDbURI                         string       `json:"gtfs_db_uri"`
+	GtfsRtEndpointURI                 string       `json:"gtfs_rt_uri"`
+	WeatherEndpointURI                string       `json:"weather_uri"`
+	DestinationName                   string       `json:"dest_name"`
+	NumberOfTripsOnScreen             int          `json:"num_trips_on_screen"`
+	MinimumTimeLeftMinutes            int          `json:"min_time_left_minutes"`
+	WalkingTimeFromArrivalStopMinutes int          `json:"walk_time_from_arrival_minutes"`
+	TripConfigs                       []TripConfig `json:"trips"`
 }
 
-type NextBusParams struct {
-	RouteID         string
-	DepartureStopID string
-	ArrivalStopID   string
+type TripConfig struct {
+	RouteID         string `json:"route_id"`
+	DepartureStopID string `json:"departure_stop_id"`
+	ArrivalStopID   string `json:"arrival_stop_id"`
 }
 
-type NextBus struct {
+type Trip struct {
+	TripID                     string
+	ServiceID                  string
 	RouteID                    string
 	DepartureStopID            string
 	ArrivalStopID              string
@@ -59,234 +61,452 @@ type NextBus struct {
 	ArrivalLastUpdateUnix      uint64
 }
 
-// type RequestParams struct {
-// 	CurretTimeUnix     int64 `json:"currentTimeUnix"`
-// 	NumBuses           int   `json:"numBuses"`
-// 	MinimumTimeLeftMin int64 `json:"minimumTimeLeftMin"`
-// }
-
-type getNextBusesHandler struct{}
-
-func (h *getNextBusesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		return
-	}
-	// var requestParams RequestParams
-	// if err := json.NewDecoder(r.Body).Decode(&requestParams); err != nil {
-	// 	log.Println(err.Error())
-	// 	w.WriteHeader(http.StatusBadRequest)
-	// 	w.Write([]byte("Invalid request body"))
-	// 	return
-	// }
-	nextBuses, err := getNextBuses([]NextBusParams{
-		{RouteID: "002", DepartureStopID: "1673", ArrivalStopID: "5216"},
-		{RouteID: "900X", DepartureStopID: "1673", ArrivalStopID: "5840"},
-	}, 3, 7)
-	if err != nil {
-		log.Println(err.Error())
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(err.Error()))
-		return
-	}
-	w.Header().Add("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(nextBuses); err != nil {
-		log.Println(err.Error())
-	}
+type TrackerRowData struct {
+	RouteID                     string
+	DepartureTime               time.Time
+	TimeLeftForDeparture        time.Duration
+	ArrivalTime                 time.Time
+	IsApproximate               bool
+	DepartureTimeScheduleOffset time.Duration
 }
 
-func parseGTFSTimeDuration(stringDuration string) (time.Duration, error) {
-	convertedDuration := stringDuration[:2] + "h" + stringDuration[3:5] + "m" + stringDuration[6:] + "s"
-	return time.ParseDuration(convertedDuration)
+type TripsMap map[string]*Trip
+type TripUpdatesSlice []*gtfs.TripUpdate
+
+type TrackerCaches struct {
+	ScheduledTrips Cached[TripsMap]
+	TripUpdates    Cached[TripUpdatesSlice]
+	Temperature    Cached[float64]
 }
 
-var cachedBaseTimetables = map[gtfsdb.GetDayTimetableOfBusParams][]gtfsdb.GetDayTimetableOfBusRow{}
-
-func getBaseTimetablesFromDB(nextBusesParams []NextBusParams, currentLocalTime *time.Time) (map[string]NextBus, error) {
-	baseTimetables := map[string]NextBus{}
-
-	ctx := context.Background()
-
-	db, err := sql.Open("mysql", dbConnStr)
+func main() {
+	config, err := loadConfig(configFilepath)
 	if err != nil {
-		return map[string]NextBus{}, err
+		log.Fatalf("Error while loading config: %v", err)
 	}
-	defer db.Close()
+	mux := http.NewServeMux()
 
-	queries := gtfsdb.New(db)
+	mux.Handle("/", http.FileServer(http.Dir("./static")))
 
-	// Offset by -4h as the schedule changes near 4AM
-	offsetTime := currentLocalTime.Add(time.Duration(-4) * time.Hour)
-	today := time.Date(offsetTime.Year(), offsetTime.Month(), offsetTime.Day(), 0, 0, 0, 0, offsetTime.Location())
-	date := offsetTime.Format("20060102")
+	caches := TrackerCaches{}
 
-	for _, nextBusParams := range nextBusesParams {
-		queryParam := gtfsdb.GetDayTimetableOfBusParams{
-			RouteID:         nextBusParams.RouteID,
-			DepartureStopID: nextBusParams.DepartureStopID,
-			ArrivalStopID:   nextBusParams.ArrivalStopID,
-			Date:            date,
+	mux.HandleFunc("/tracker_text", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			return
 		}
-		queryResults, ok := cachedBaseTimetables[queryParam]
-		if !ok {
-			log.Println("Querying timetables in DB for", queryParam)
-			queryResults, err = queries.GetDayTimetableOfBus(ctx, queryParam)
-			if err != nil {
-				return map[string]NextBus{}, err
-			}
-			cachedBaseTimetables[queryParam] = queryResults
-		}
-		for _, queryResult := range queryResults {
-			departureTimeDuration, err := parseGTFSTimeDuration(queryResult.DepartureTime)
-			if err != nil {
-				return map[string]NextBus{}, err
-			}
-			arrivalTimeDuration, err := parseGTFSTimeDuration(queryResult.ArrivalTime)
-			if err != nil {
-				return map[string]NextBus{}, err
-			}
-			baseTimetables[queryResult.TripID] = NextBus{
-				RouteID:                    nextBusParams.RouteID,
-				DepartureStopID:            nextBusParams.DepartureStopID,
-				ArrivalStopID:              nextBusParams.ArrivalStopID,
-				DepartureTimeUnix:          today.Add(departureTimeDuration).Unix(),
-				DepartureScheduledTimeUnix: today.Add(departureTimeDuration).Unix(),
-				ArrivalTimeUnix:            today.Add(arrivalTimeDuration).Unix(),
-				ArrivalScheduledTimeUnix:   today.Add(arrivalTimeDuration).Unix(),
-				DepartureLastUpdateUnix:    0,
-				ArrivalLastUpdateUnix:      0,
-			}
-		}
-	}
-
-	return baseTimetables, nil
-}
-
-var cachedTripUpdates = []*gtfs.TripUpdate{}
-var lastUpdatedTripUpdates = int64(0)
-
-func getTripUpdates() ([]*gtfs.TripUpdate, error) {
-	tripUpdates := []*gtfs.TripUpdate{}
-
-	client := &http.Client{}
-
-	req, err := http.NewRequest("GET", gtfsRtUrl, nil)
-	// req.SetBasicAuth(username, password)
-	resp, err := client.Do(req)
-	if err != nil {
-		return []*gtfs.TripUpdate{}, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return []*gtfs.TripUpdate{}, err
-	}
-
-	feed := gtfs.FeedMessage{}
-	err = proto.Unmarshal(body, &feed)
-	if err != nil {
-		return []*gtfs.TripUpdate{}, err
-	}
-
-	for _, entity := range feed.Entity {
-		tripUpdate := entity.GetTripUpdate()
-		if tripUpdate != nil {
-			tripUpdates = append(tripUpdates, tripUpdate)
-		}
-	}
-	return tripUpdates, nil
-}
-
-func getNextBuses(
-	nextBusesParams []NextBusParams,
-	numBuses int,
-	minimumTimeLeftMinutes int64,
-) ([]NextBus, error) {
-	currentLocalTime := time.Now()
-
-	nextBusesMap, err := getBaseTimetablesFromDB(nextBusesParams, &currentLocalTime)
-	if err != nil {
-		return []NextBus{}, err
-	}
-
-	if currentLocalTime.Add(-tripUpdatesExpiration).Unix() > lastUpdatedTripUpdates {
-		log.Println("Updating trip update entries (GTFS-RT API)")
-		tripUpdates, err := getTripUpdates()
+		text, err := getTrackerText(config, &caches)
 		if err != nil {
-			return []NextBus{}, err
+			log.Println(err.Error())
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(err.Error()))
+			return
 		}
-		cachedTripUpdates = tripUpdates
-		lastUpdatedTripUpdates = currentLocalTime.Unix()
-	}
+		w.Header().Add("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, text)
+	})
 
-	for _, tripUpdate := range cachedTripUpdates {
-		tripId := tripUpdate.Trip.TripId
-		timestamp := tripUpdate.Timestamp
-		if tripId == nil || timestamp == nil {
+	log.Println("Server open in port", config.ServerPort)
+	http.ListenAndServe(":"+strconv.Itoa(config.ServerPort), mux)
+}
+
+func loadConfig(configFilepath string) (*TrackerConfig, error) {
+	var config *TrackerConfig = nil
+	configFile, err := os.Open(configFilepath)
+	if err != nil {
+		return config, err
+	}
+	defer configFile.Close()
+	jsonDecoder := json.NewDecoder(configFile)
+	if err := jsonDecoder.Decode(&config); err != nil {
+		return config, err
+	}
+	return config, nil
+}
+
+func getTrackerText(config *TrackerConfig, caches *TrackerCaches) (string, error) {
+	// TODO: getting scheduled trips and getting trip updates are parallelizable
+	tripsMap, err := getScheduledTrips(config.GtfsDbURI, config.TripConfigs, &caches.ScheduledTrips)
+	if err != nil {
+		return "", err
+	}
+	tripUpdates, err := getTripUpdates(config.GtfsRtEndpointURI, config.TripConfigs, &caches.TripUpdates)
+	if err != nil {
+		return "", err
+	}
+	temperature, err := getCurrentTemperature(config.WeatherEndpointURI, &caches.Temperature)
+	if err != nil {
+		return "", err
+	}
+	applyTripUpdates(tripsMap, tripUpdates)
+	tripsOnScreen := filterTrips(tripsMap, config.MinimumTimeLeftMinutes, config.NumberOfTripsOnScreen)
+
+	trackerRows := make([]TrackerRowData, len(tripsOnScreen))
+	currentLocalTime := time.Now()
+	for i, trip := range tripsOnScreen {
+		departureTime := time.Unix(trip.DepartureTimeUnix, 0)
+		trackerRows[i] = TrackerRowData{
+			RouteID:                     trip.RouteID,
+			DepartureTime:               departureTime,
+			TimeLeftForDeparture:        departureTime.Sub(currentLocalTime),
+			ArrivalTime:                 time.Unix(trip.ArrivalTimeUnix, 0).Add(time.Duration(config.WalkingTimeFromArrivalStopMinutes) * time.Minute),
+			IsApproximate:               currentLocalTime.Sub(time.Unix(int64(trip.DepartureLastUpdateUnix), 0)) > approximateTimeThreshold,
+			DepartureTimeScheduleOffset: departureTime.Sub(time.Unix(trip.DepartureScheduledTimeUnix, 0)),
+		}
+	}
+	var trackerTextBuilder strings.Builder
+	trackerTextBuilder.WriteString(formatTrackerTitle(*temperature))
+	trackerTextBuilder.WriteRune('\n')
+	trackerTextBuilder.WriteString(formatTrackerHeader(config.DestinationName))
+	trackerTextBuilder.WriteRune('\n')
+	for i, trackerRowData := range trackerRows {
+		trackerTextBuilder.WriteString(formatTrackerRow(trackerRowData))
+		if i < len(trackerRows)-1 {
+			trackerTextBuilder.WriteRune('\n')
+		}
+	}
+	return trackerTextBuilder.String(), nil
+}
+
+func filterTrips(tripsMap *TripsMap, minimumTimeLeftMinutes int, numberOfTrips int) []*Trip {
+	var trips []*Trip
+	for _, trip := range *tripsMap {
+		if trip.ArrivalTimeUnix == 0 || trip.DepartureTimeUnix == 0 {
 			continue
 		}
-		nextBusEntry, ok := nextBusesMap[*tripId]
-		if !ok {
-			continue
-		}
-		for _, stopTimeUpdate := range tripUpdate.StopTimeUpdate {
-			if stopTimeUpdate.StopId == nil {
-				continue
-			}
-			// TODO: still not sure if calculating with delay is more
-			// accurate than using the reported time.
-			if *stopTimeUpdate.StopId == nextBusEntry.DepartureStopID && *timestamp > nextBusEntry.DepartureLastUpdateUnix {
-				if stopTimeUpdate.Departure == nil {
-					continue
-				}
-				if stopTimeUpdate.Departure.Delay != nil {
-					nextBusEntry.DepartureTimeUnix = nextBusEntry.DepartureScheduledTimeUnix + int64(*stopTimeUpdate.Departure.Delay)
-					nextBusEntry.DepartureLastUpdateUnix = *tripUpdate.Timestamp
-				} else if stopTimeUpdate.Departure.Time != nil {
-					nextBusEntry.DepartureTimeUnix = *stopTimeUpdate.Departure.Time
-					nextBusEntry.DepartureLastUpdateUnix = *tripUpdate.Timestamp
-				}
-			}
-			if *stopTimeUpdate.StopId == nextBusEntry.ArrivalStopID && *timestamp > nextBusEntry.ArrivalLastUpdateUnix {
-				var arrival *gtfs.TripUpdate_StopTimeEvent
-				if stopTimeUpdate.Arrival != nil {
-					arrival = stopTimeUpdate.Arrival
-				} else {
-					arrival = stopTimeUpdate.Departure
-				}
-				if arrival == nil {
-					continue
-				}
-				if arrival.Delay != nil {
-					nextBusEntry.ArrivalTimeUnix = nextBusEntry.ArrivalScheduledTimeUnix + int64(*arrival.Delay)
-					nextBusEntry.ArrivalLastUpdateUnix = *tripUpdate.Timestamp
-				} else if arrival.Time != nil {
-					nextBusEntry.ArrivalTimeUnix = *arrival.Time
-					nextBusEntry.ArrivalLastUpdateUnix = *tripUpdate.Timestamp
-				}
-			}
-		}
-		nextBusesMap[*tripId] = nextBusEntry
+		trips = append(trips, trip)
 	}
 
-	var nextBuses []NextBus
-	for _, nextBus := range nextBusesMap {
-		nextBuses = append(nextBuses, nextBus)
-	}
-
-	sort.Slice(nextBuses, func(i, j int) bool {
-		return nextBuses[i].DepartureTimeUnix < nextBuses[j].DepartureTimeUnix
+	sort.Slice(trips, func(i, j int) bool {
+		return trips[i].DepartureTimeUnix < trips[j].DepartureTimeUnix
 	})
 	firstIndex := 0
-	for i, nextBus := range nextBuses {
-		departureTime := time.Unix(nextBus.DepartureTimeUnix, 0)
-		minimumOffset := time.Duration(minimumTimeLeftMinutes) * time.Minute
-		if departureTime.After(currentLocalTime.Add(minimumOffset)) {
+	currentLocalTime := time.Now()
+	minimumOffset := time.Duration(minimumTimeLeftMinutes) * time.Minute
+	minimumDepartureTime := currentLocalTime.Add(minimumOffset)
+	for i, nextTrip := range trips {
+		departureTime := time.Unix(nextTrip.DepartureTimeUnix, 0)
+		if departureTime.After(minimumDepartureTime) {
 			firstIndex = i
 			break
 		}
 	}
-	lastIndex := min(len(nextBuses), firstIndex+numBuses)
+	lastIndex := min(len(trips), firstIndex+numberOfTrips)
+	return trips[firstIndex:lastIndex]
+}
 
-	return nextBuses[firstIndex:lastIndex], nil
+func formatTrackerTitle(currentTemperature float64) string {
+	return fmt.Sprintf("    %s  %3.1f°C  ",
+		time.Now().Format("15:04"),
+		currentTemperature,
+	)
+}
+
+func formatTrackerHeader(destination string) string {
+	return fmt.Sprintf("bus   departure @%-4s", destination)
+}
+
+func formatTrackerRow(trackerRowData TrackerRowData) string {
+	var approximateSymbol string = " "
+	if trackerRowData.IsApproximate {
+		approximateSymbol = "~"
+	} else if trackerRowData.TimeLeftForDeparture.Minutes() > 99 {
+		approximateSymbol = "+"
+	}
+	// var statusText string = "O T"
+	// depTimeOffsetMinutes := math.Round(trackerRowData.DepartureTimeScheduleOffset.Minutes())
+	// if depTimeOffsetMinutes > 1 {
+	// 	statusText = fmt.Sprintf("L %.0fm", depTimeOffsetMinutes)
+	// } else if depTimeOffsetMinutes < -1 {
+	// 	statusText = fmt.Sprintf("E %.0fm", -depTimeOffsetMinutes)
+	// }
+	return fmt.Sprintf("%-4s %s%2.0fm-%s %s",
+		trackerRowData.RouteID,
+		approximateSymbol,
+		math.Min(math.Round(trackerRowData.TimeLeftForDeparture.Minutes()), 99),
+		trackerRowData.DepartureTime.Format("15:04"),
+		trackerRowData.ArrivalTime.Format("15:04"),
+	)
+}
+
+func getScheduledTrips(dbUri string, tripConfigs []TripConfig, cacheHandle *Cached[TripsMap]) (*TripsMap, error) {
+	cacheHandle.Lock()
+	defer cacheHandle.Unlock()
+	if trips := cacheHandle.Get(); trips != nil {
+		return trips, nil
+	}
+	jsonBackupFilepath := filepath.Join(dataDirFilepath, scheduledTripsBackupFilename)
+	backedUpScheduledTrips, _ := tryLoadJsonBackup[Cached[TripsMap]](jsonBackupFilepath)
+	if backedUpScheduledTrips != nil {
+		log.Println("Loaded JSON back up for scheduled trips")
+		cacheHandle.Value = backedUpScheduledTrips.Value
+		cacheHandle.Expiration = backedUpScheduledTrips.Expiration
+		if trips := cacheHandle.Get(); trips != nil {
+			return trips, nil
+		}
+		log.Println("JSON back up is out of date, calculating scheduled trips")
+	}
+	cutoffTimeDuration, err := parseGTFSTimeDuration(timetableCutoffTime)
+	if err != nil {
+		return nil, err
+	}
+	currentLocalTime := time.Now()
+	offsetTime := currentLocalTime.Add(-cutoffTimeDuration)
+	today := time.Date(offsetTime.Year(), offsetTime.Month(), offsetTime.Day(), 0, 0, 0, 0, offsetTime.Location())
+	tomorrow := today.Add(time.Duration(24) * time.Hour)
+	tripsMap, err := calculateScheduledTrips(dbUri, tripConfigs, today)
+	if err != nil {
+		return nil, err
+	}
+	cacheHandle.Update(tripsMap, tomorrow.Add(cutoffTimeDuration))
+	trySaveJsonBackup(filepath.Join(dataDirFilepath, scheduledTripsBackupFilename), &cacheHandle)
+	if tripsMap != nil {
+		return tripsMap, nil
+	}
+	return nil, nil
+}
+
+func calculateScheduledTrips(dbUri string, tripConfigs []TripConfig, today time.Time) (*TripsMap, error) {
+	date := today.Format("20060102")
+	downloadAndExtractZip(dbUri, dataDirFilepath)
+	// 1: from calender_dates.txt, get service_id that matches datestamp
+	serviceIdsSet := make(Set[string])
+	log.Println("Processing calendar_dates.txt")
+	{
+		calendarDatesFile, err := os.Open(filepath.Join(dataDirFilepath, "calendar_dates.txt"))
+		if err != nil {
+			return nil, err
+		}
+		defer calendarDatesFile.Close()
+		for records, err := range iterateCsvFileRows(calendarDatesFile) {
+			if err != nil {
+				return nil, err
+			}
+			line := calendarDatesTxtLineFromRecords(records)
+			if *line.Date == date {
+				serviceIdsSet.Add(*line.ServiceID)
+			}
+		}
+		if len(serviceIdsSet) == 0 {
+			return nil, errors.New("No ServiceID found in calendar_dates.txt")
+		}
+	}
+	// 2: from trips.txt, get list of trip_ids that match route_ids and service_id
+	tripsMap := make(TripsMap)
+	log.Println("Processing trips.txt")
+	{
+		tripsFile, err := os.Open(filepath.Join(dataDirFilepath, "trips.txt"))
+		if err != nil {
+			return nil, err
+		}
+		for records, err := range iterateCsvFileRows(tripsFile) {
+			if err != nil {
+				return nil, err
+			}
+			line := tripsTxtLineFromRecords(records)
+			if !serviceIdsSet.Has(*line.ServiceID) {
+				continue
+			}
+			for _, tripConfig := range tripConfigs {
+				if tripConfig.RouteID == *line.RouteID {
+					tripsMap[*line.TripID] = &Trip{
+						TripID:          *line.TripID,
+						RouteID:         *line.RouteID,
+						ServiceID:       *line.ServiceID,
+						DepartureStopID: tripConfig.DepartureStopID,
+						ArrivalStopID:   tripConfig.ArrivalStopID,
+					}
+					break
+				}
+			}
+		}
+	}
+	// 3: from stop_times.txt, for each trip_id get arrival_time matching arrival_stop_id and departure_time matching departure_stop_id
+	log.Println("Processing stop_times.txt")
+	{
+		stopTimesFile, err := os.Open(filepath.Join(dataDirFilepath, "stop_times.txt"))
+		if err != nil {
+			return nil, err
+		}
+		for records, err := range iterateCsvFileRows(stopTimesFile) {
+			if err != nil {
+				return nil, err
+			}
+			line := stopTimesTxtLineFromRecords(records)
+			trip, exists := tripsMap[*line.TripID]
+			if exists {
+				if *line.StopID == trip.DepartureStopID {
+					departureTimeDuration, err := parseGTFSTimeDuration(*line.DepartureTime)
+					if err != nil {
+						return nil, err
+					}
+					trip.DepartureTimeUnix = today.Add(departureTimeDuration).Unix()
+					trip.DepartureScheduledTimeUnix = trip.DepartureTimeUnix
+				}
+				if *line.StopID == trip.ArrivalStopID {
+					arrivalTimeDuration, err := parseGTFSTimeDuration(*line.ArrivalTime)
+					if err != nil {
+						return nil, err
+					}
+					trip.ArrivalTimeUnix = today.Add(arrivalTimeDuration).Unix()
+					trip.ArrivalScheduledTimeUnix = trip.ArrivalTimeUnix
+				}
+			}
+		}
+	}
+	return &tripsMap, nil
+}
+
+func applyTripUpdates(trips *TripsMap, tripUpdates *TripUpdatesSlice) {
+	for _, tripUpdate := range *tripUpdates {
+		tripId := tripUpdate.Trip.TripId
+		if tripId == nil || tripUpdate.Timestamp == nil {
+			continue
+		}
+		tripEntry, ok := (*trips)[*tripId]
+		if !ok {
+			continue
+		}
+		applyTripUpdate(tripEntry, tripUpdate)
+	}
+}
+
+func getTripUpdates(gtfsRtUrl string, tripConfigs []TripConfig, cacheHandle *Cached[TripUpdatesSlice]) (*TripUpdatesSlice, error) {
+	cacheHandle.Lock()
+	defer cacheHandle.Unlock()
+
+	if recentTripUpdates := cacheHandle.Get(); recentTripUpdates != nil {
+		return recentTripUpdates, nil
+	}
+
+	log.Println("Updating trip update entries (GTFS-RT API)")
+
+	feed := gtfs.FeedMessage{}
+	{
+		client := &http.Client{}
+		req, err := http.NewRequest("GET", gtfsRtUrl, nil)
+		if err != nil {
+			return nil, err
+		}
+		// req.SetBasicAuth(username, password)
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+
+		err = proto.Unmarshal(body, &feed)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var tripUpdates TripUpdatesSlice
+	for _, entity := range feed.Entity {
+		tripUpdate := entity.GetTripUpdate()
+		if tripUpdate != nil {
+			for _, tripConfig := range tripConfigs {
+				if tripUpdate.Trip.GetRouteId() == tripConfig.RouteID {
+					tripUpdates = append(tripUpdates, tripUpdate)
+					break
+				}
+			}
+		}
+	}
+	cacheHandle.Update(&tripUpdates, time.Now().Add(realtimeUpdatesTtl))
+	return &tripUpdates, nil
+}
+
+func applyTripUpdate(trip *Trip, tripUpdate *gtfs.TripUpdate) {
+	for _, stopTimeUpdate := range tripUpdate.StopTimeUpdate {
+		if stopTimeUpdate.StopId == nil {
+			continue
+		}
+		// TODO: still not sure if calculating with delay is more
+		// accurate than using the reported time.
+		// Might try calculating both and logging if they differ for any
+		// reason
+		if *stopTimeUpdate.StopId == trip.DepartureStopID && *tripUpdate.Timestamp > trip.DepartureLastUpdateUnix {
+			if stopTimeUpdate.Departure == nil {
+				continue
+			}
+			if stopTimeUpdate.Departure.Delay != nil {
+				trip.DepartureTimeUnix = trip.DepartureScheduledTimeUnix + int64(*stopTimeUpdate.Departure.Delay)
+				trip.DepartureLastUpdateUnix = *tripUpdate.Timestamp
+			} else if stopTimeUpdate.Departure.Time != nil {
+				trip.DepartureTimeUnix = *stopTimeUpdate.Departure.Time
+				trip.DepartureLastUpdateUnix = *tripUpdate.Timestamp
+			}
+		}
+		if *stopTimeUpdate.StopId == trip.ArrivalStopID && *tripUpdate.Timestamp > trip.ArrivalLastUpdateUnix {
+			var arrival *gtfs.TripUpdate_StopTimeEvent
+			if stopTimeUpdate.Arrival != nil {
+				arrival = stopTimeUpdate.Arrival
+			} else {
+				arrival = stopTimeUpdate.Departure
+			}
+			if arrival == nil {
+				continue
+			}
+			if arrival.Delay != nil {
+				trip.ArrivalTimeUnix = trip.ArrivalScheduledTimeUnix + int64(*arrival.Delay)
+				trip.ArrivalLastUpdateUnix = *tripUpdate.Timestamp
+			} else if arrival.Time != nil {
+				trip.ArrivalTimeUnix = *arrival.Time
+				trip.ArrivalLastUpdateUnix = *tripUpdate.Timestamp
+			}
+		}
+	}
+}
+
+type WeatherPayload struct {
+	Features []struct {
+		Properties struct {
+			CurrentConditions struct {
+				Temperature struct {
+					Value struct {
+						En float64 `json:"en"`
+					} `json:"value"`
+				} `json:"temperature"`
+			} `json:"currentConditions"`
+		} `json:"properties"`
+	} `json:"features"`
+}
+
+func getCurrentTemperature(weatherUrl string, cacheHandle *Cached[float64]) (*float64, error) {
+	cacheHandle.Lock()
+	defer cacheHandle.Unlock()
+
+	if currentTemperature := cacheHandle.Get(); currentTemperature != nil {
+		return currentTemperature, nil
+	}
+	log.Println("Updating current temperature (Weather.gc.ca API)")
+	var currentTemperature float64
+	{
+		client := &http.Client{}
+		req, err := http.NewRequest("GET", weatherUrl, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		var data WeatherPayload
+		err = json.NewDecoder(resp.Body).Decode(&data)
+		if err != nil {
+			return nil, err
+		}
+
+		currentTemperature = data.Features[0].Properties.CurrentConditions.Temperature.Value.En
+	}
+	cacheHandle.Update(&currentTemperature, time.Now().Add(temperatureTtl))
+	return &currentTemperature, nil
 }

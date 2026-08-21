@@ -1,0 +1,22 @@
+{
+  "server_port": 8080,
+  "gtfs_db_uri": "https://.../gtfs.zip",
+  "gtfs_rt_uri": "http://.../tripupdate/tripupdates.pb",
+  "weather_uri": "https://api.weather.gc.ca/collections/citypageweather-realtime/items?f=json&lang=en-CA&identifier=...",
+  "dest_name": "DEST",
+  "num_trips_on_screen": 2,
+  "min_time_left_minutes": 10,
+  "walk_time_from_arrival_minutes": 10,
+  "trips": [
+    {
+      "route_id": "...",
+      "departure_stop_id": "...",
+      "arrival_stop_id": "..."
+    },
+    {
+      "route_id": "...",
+      "departure_stop_id": "...",
+      "arrival_stop_id": "..."
+    }
+  ]
+}

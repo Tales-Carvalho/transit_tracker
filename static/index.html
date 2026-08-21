@@ -4,41 +4,48 @@
 	<meta charset="UTF-8">
 	<meta http-equiv="X-UA-Compatible" content="IE=edge">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<script src="main.js" defer></script>
 	<title>Transit Tracker</title>
-	<link rel="stylesheet" href="style.css">
+	<style>
+	:root {
+		--color-primary: rgb(255, 204, 0);
+		--color-secondary: rgb(0, 0, 0);
+	}
+	body {
+		background-color: var(--color-secondary);
+		color: var(--color-primary);
+		margin: 0;
+		font-family: monospace;
+		font-size: 7vw;
+		font-weight: bold;
+	}
+	.content {
+	    display: flex;
+		align-items: center;
+		justify-content: center;
+		height: 100vh;
+	}
+	.content-main {
+		white-space: pre;
+		text-align: center;
+	}
+	</style>
+	<link rel="icon" type="image/x-icon" href="favicon.ico">
 </head>
 <body>
 	<div class="content">
-		<div class="content-main" id="next-buses">
-			<div class="content-row content-centered">
-				<div>Loading...</div>
-			</div>
-		</div>
-		<div class="content-footer">
-			<div class="content-row content-centered">
-				<div id="current-time">??:??</div>
-				<div id="current-temp"> ??&deg;C</div>
-			</div>
-		</div>
+  		<div class="content-main" id="trips">
+ 			<div>Loading...</div>
+  		</div>
 	</div>
-	<!-- <table class="content" id="next-buses"> -->
-	<!-- 	<tr> -->
-	<!-- 		<td>002 </td> -->
-	<!-- 		<td>  5min</td> -->
-	<!-- 		<td>12:30@WEM</td> -->
-	<!-- 	</tr> -->
-	<!-- 	<tr> -->
-	<!-- 		<td>900X</td> -->
-	<!-- 		<td>~22min</td> -->
-	<!-- 		<td>12:50@WEM</td> -->
-	<!-- 	</tr> -->
-	<!-- 	<tr> -->
-	<!-- 		<td>002 </td> -->
-	<!-- 		<td>~40min</td> -->
-	<!-- 		<td>13:40@WEM</td> -->
-	<!-- 	</tr> -->
-	<!-- </table> -->
 </body>
+<script>
+const TRACKER_TEXT_ROUTE = "/tracker_text"
+async function updateTrackerText() {
+  const response = await fetch(TRACKER_TEXT_ROUTE)
+  const responseText = await response.text()
+  document.getElementById("trips").innerHTML = responseText
+}
+updateTrackerText()
+setInterval(updateTrackerText, 5000)
+</script>
 </html>
-

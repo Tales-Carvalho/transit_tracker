@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +45,7 @@ type TrackerConfig struct {
 
 type TripConfig struct {
 	RouteID         string `json:"route_id"`
+	DirectionID     int    `json:"direction_id"`
 	DepartureStopID string `json:"departure_stop_id"`
 	ArrivalStopID   string `json:"arrival_stop_id"`
 }
@@ -52,6 +54,7 @@ type Trip struct {
 	TripID                     string
 	ServiceID                  string
 	RouteID                    string
+	DirectionID                int
 	DepartureStopID            string
 	ArrivalStopID              string
 	DepartureScheduledTimeUnix int64
@@ -201,7 +204,7 @@ func filterTrips(tripsMap *TripsMap, minimumTimeLeftMinutes int, numberOfTrips i
 }
 
 func formatTrackerTitle(currentTemperature float64, location *time.Location) string {
-	return fmt.Sprintf("    %s  %3.1f°C  ",
+	return fmt.Sprintf("    %s  %3.1f°C    ",
 		time.Now().In(location).Format("15:04"),
 		currentTemperature,
 	)
@@ -273,12 +276,32 @@ func getScheduledTrips(dbUri string, tripConfigs []TripConfig, cacheHandle *Cach
 
 func calculateScheduledTrips(dbUri string, tripConfigs []TripConfig, today time.Time) (*TripsMap, error) {
 	date := today.Format("20060102")
-	downloadAndExtractZip(dbUri, dataDirFilepath)
+	// 0: download zip file from dbUri
+	tmpZipFile, err := os.CreateTemp("", "tmp.zip")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmpZipFile.Name())
+	defer tmpZipFile.Close()
+	{
+		resp, err := http.Get(dbUri)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		io.Copy(tmpZipFile, resp.Body)
+	}
+	zipReader, err := zip.OpenReader(tmpZipFile.Name())
+	if err != nil {
+		return nil, err
+	}
+	defer zipReader.Close()
 	// 1: from calender_dates.txt, get service_id that matches datestamp
 	serviceIdsSet := make(Set[string])
 	log.Println("Processing calendar_dates.txt")
 	{
-		calendarDatesFile, err := os.Open(filepath.Join(dataDirFilepath, "calendar_dates.txt"))
+		zippedCalendarDatesFile := findNamedFileInZip("calendar_dates.txt", zipReader)
+		calendarDatesFile, err := zippedCalendarDatesFile.Open()
 		if err != nil {
 			return nil, err
 		}
@@ -300,7 +323,8 @@ func calculateScheduledTrips(dbUri string, tripConfigs []TripConfig, today time.
 	tripsMap := make(TripsMap)
 	log.Println("Processing trips.txt")
 	{
-		tripsFile, err := os.Open(filepath.Join(dataDirFilepath, "trips.txt"))
+		zippedTripsFile := findNamedFileInZip("trips.txt", zipReader)
+		tripsFile, err := zippedTripsFile.Open()
 		if err != nil {
 			return nil, err
 		}
@@ -312,12 +336,17 @@ func calculateScheduledTrips(dbUri string, tripConfigs []TripConfig, today time.
 			if !serviceIdsSet.Has(*line.ServiceID) {
 				continue
 			}
+			lineDirIdInt, err := strconv.Atoi(*line.DirectionID)
+			if err != nil {
+				return nil, err
+			}
 			for _, tripConfig := range tripConfigs {
-				if tripConfig.RouteID == *line.RouteID {
+				if tripConfig.RouteID == *line.RouteID && tripConfig.DirectionID == lineDirIdInt {
 					tripsMap[*line.TripID] = &Trip{
 						TripID:          *line.TripID,
 						RouteID:         *line.RouteID,
 						ServiceID:       *line.ServiceID,
+						DirectionID:     lineDirIdInt,
 						DepartureStopID: tripConfig.DepartureStopID,
 						ArrivalStopID:   tripConfig.ArrivalStopID,
 					}
@@ -329,7 +358,8 @@ func calculateScheduledTrips(dbUri string, tripConfigs []TripConfig, today time.
 	// 3: from stop_times.txt, for each trip_id get arrival_time matching arrival_stop_id and departure_time matching departure_stop_id
 	log.Println("Processing stop_times.txt")
 	{
-		stopTimesFile, err := os.Open(filepath.Join(dataDirFilepath, "stop_times.txt"))
+		zippedStopTimesFile := findNamedFileInZip("stop_times.txt", zipReader)
+		stopTimesFile, err := zippedStopTimesFile.Open()
 		if err != nil {
 			return nil, err
 		}

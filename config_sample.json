@@ -11,11 +11,13 @@
   "trips": [
     {
       "route_id": "...",
+      "direction_id": 0,
       "departure_stop_id": "...",
       "arrival_stop_id": "..."
     },
     {
       "route_id": "...",
+      "direction_id": 1,
       "departure_stop_id": "...",
       "arrival_stop_id": "..."
     }

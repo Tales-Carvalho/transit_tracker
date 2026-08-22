@@ -6,10 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"iter"
-	"net/http"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 )
@@ -91,59 +88,16 @@ func parseGTFSTimeDuration(stringDuration string) (time.Duration, error) {
 	return time.ParseDuration(convertedDuration)
 }
 
-func downloadAndExtractZip(url, destDir string) error {
-	var tmpZipFile, err = os.CreateTemp("", "tmp.zip")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmpZipFile.Name())
-	defer tmpZipFile.Close()
-
-	{
-		resp, err := http.Get(url)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		io.Copy(tmpZipFile, resp.Body)
-	}
-	return unzip(tmpZipFile.Name(), destDir)
-}
-
-func unzip(srcZip, destDir string) error {
-	zipReader, err := zip.OpenReader(srcZip)
-	if err != nil {
-		return err
-	}
-	defer zipReader.Close()
+func findNamedFileInZip(filename string, zipReader *zip.ReadCloser) *zip.File {
 	for _, srcFile := range zipReader.File {
-		cleanSrcFilePath := filepath.Clean(srcFile.Name)
-		if strings.HasPrefix(cleanSrcFilePath, "..") || strings.HasPrefix(cleanSrcFilePath, "/") {
-			continue
+		if srcFile.Name == filename {
+			return srcFile
 		}
-		outFilePath := filepath.Join(destDir, cleanSrcFilePath)
-		if srcFile.FileInfo().IsDir() {
-			os.MkdirAll(outFilePath, srcFile.Mode())
-			continue
-		}
-		os.MkdirAll(filepath.Dir(outFilePath), 0755)
-
-		outFileHandle, err := os.OpenFile(outFilePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, srcFile.Mode())
-		if err != nil {
-			return err
-		}
-		defer outFileHandle.Close()
-		srcFileHandle, err := srcFile.Open()
-		if err != nil {
-			return err
-		}
-		defer srcFileHandle.Close()
-		io.Copy(outFileHandle, srcFileHandle)
 	}
 	return nil
 }
 
-func iterateCsvFileRows(fileHandle *os.File) iter.Seq2[[]string, error] {
+func iterateCsvFileRows(fileHandle io.Reader) iter.Seq2[[]string, error] {
 	return func(yield func([]string, error) bool) {
 		csvReader := csv.NewReader(fileHandle)
 		_, err := csvReader.Read() // header
@@ -180,16 +134,18 @@ func calendarDatesTxtLineFromRecords(records []string) CalendarDatesTxtLine {
 }
 
 type TripsTxtLine struct {
-	RouteID   *string
-	ServiceID *string
-	TripID    *string
+	RouteID     *string
+	ServiceID   *string
+	TripID      *string
+	DirectionID *string
 }
 
 func tripsTxtLineFromRecords(records []string) TripsTxtLine {
 	return TripsTxtLine{
-		RouteID:   &records[0],
-		ServiceID: &records[1],
-		TripID:    &records[2],
+		RouteID:     &records[0],
+		ServiceID:   &records[1],
+		TripID:      &records[2],
+		DirectionID: &records[4],
 	}
 }
 

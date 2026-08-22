@@ -87,7 +87,10 @@ type TrackerRowData struct {
 type TripsMap map[string]*Trip
 type TripUpdatesSlice []*gtfs.TripUpdate
 
-type TrackerCaches struct {
+// TODO: transform this into AppContext, add time location and config
+type AppContext struct {
+	Config         *TrackerConfig
+	TimeLocation   *time.Location
 	ScheduledTrips Cached[TripsMap]
 	TripUpdates    Cached[TripUpdatesSlice]
 	Temperature    Cached[float64]
@@ -106,14 +109,17 @@ func main() {
 
 	mux.Handle("/", http.FileServer(http.Dir("./static")))
 
-	caches := TrackerCaches{}
+	appContext := AppContext{
+		Config:       config,
+		TimeLocation: timeLocation,
+	}
 
 	mux.HandleFunc("/tracker_text", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			return
 		}
 		config.overrideFromQueryParams(r.URL.Query())
-		text, err := getTrackerText(config, timeLocation, &caches)
+		text, err := getTrackerText(&appContext)
 		if err != nil {
 			log.Println(err.Error())
 			w.WriteHeader(http.StatusInternalServerError)
@@ -143,22 +149,22 @@ func loadConfig(configFilepath string) (*TrackerConfig, error) {
 	return config, nil
 }
 
-func getTrackerText(config *TrackerConfig, timeLocation *time.Location, caches *TrackerCaches) (string, error) {
+func getTrackerText(ctx *AppContext) (string, error) {
 	// TODO: getting scheduled trips and getting trip updates are parallelizable
-	tripsMap, err := getScheduledTrips(config.GtfsDbURI, config.TripConfigs, &caches.ScheduledTrips)
+	tripsMap, err := getScheduledTrips(ctx.Config.GtfsDbURI, ctx.Config.TripConfigs, ctx.TimeLocation, &ctx.ScheduledTrips)
 	if err != nil {
 		return "", err
 	}
-	tripUpdates, err := getTripUpdates(config.GtfsRtEndpointURI, config.TripConfigs, &caches.TripUpdates)
+	tripUpdates, err := getTripUpdates(ctx.Config.GtfsRtEndpointURI, ctx.Config.TripConfigs, &ctx.TripUpdates)
 	if err != nil {
 		return "", err
 	}
-	temperature, err := getCurrentTemperature(config.WeatherEndpointURI, &caches.Temperature)
+	temperature, err := getCurrentTemperature(ctx.Config.WeatherEndpointURI, &ctx.Temperature)
 	if err != nil {
 		return "", err
 	}
 	applyTripUpdates(tripsMap, tripUpdates)
-	tripsOnScreen := filterTrips(tripsMap, config.MinimumTimeLeftMinutes, config.NumberOfTripsOnScreen)
+	tripsOnScreen := filterTrips(tripsMap, ctx.Config.MinimumTimeLeftMinutes, ctx.Config.NumberOfTripsOnScreen)
 
 	trackerRows := make([]TrackerRowData, len(tripsOnScreen))
 	currentLocalTime := time.Now()
@@ -168,18 +174,18 @@ func getTrackerText(config *TrackerConfig, timeLocation *time.Location, caches *
 			RouteID:                     trip.RouteID,
 			DepartureTime:               departureTime,
 			TimeLeftForDeparture:        departureTime.Sub(currentLocalTime),
-			ArrivalTime:                 time.Unix(trip.ArrivalTimeUnix, 0).Add(time.Duration(config.WalkingTimeFromArrivalStopMinutes) * time.Minute),
+			ArrivalTime:                 time.Unix(trip.ArrivalTimeUnix, 0).Add(time.Duration(ctx.Config.WalkingTimeFromArrivalStopMinutes) * time.Minute),
 			IsApproximate:               currentLocalTime.Sub(time.Unix(int64(trip.DepartureLastUpdateUnix), 0)) > approximateTimeThreshold,
 			DepartureTimeScheduleOffset: departureTime.Sub(time.Unix(trip.DepartureScheduledTimeUnix, 0)),
 		}
 	}
 	var trackerTextBuilder strings.Builder
-	trackerTextBuilder.WriteString(formatTrackerTitle(*temperature, timeLocation))
+	trackerTextBuilder.WriteString(formatTrackerTitle(*temperature, ctx.TimeLocation))
 	trackerTextBuilder.WriteRune('\n')
-	trackerTextBuilder.WriteString(formatTrackerHeader(config.DestinationName))
+	trackerTextBuilder.WriteString(formatTrackerHeader(ctx.Config.DestinationName))
 	trackerTextBuilder.WriteRune('\n')
 	for i, trackerRowData := range trackerRows {
-		trackerTextBuilder.WriteString(formatTrackerRow(trackerRowData, timeLocation))
+		trackerTextBuilder.WriteString(formatTrackerRow(trackerRowData, ctx.TimeLocation))
 		if i < len(trackerRows)-1 {
 			trackerTextBuilder.WriteRune('\n')
 		}
@@ -248,7 +254,7 @@ func formatTrackerRow(trackerRowData TrackerRowData, location *time.Location) st
 	)
 }
 
-func getScheduledTrips(dbUri string, tripConfigs []TripConfig, cacheHandle *Cached[TripsMap]) (*TripsMap, error) {
+func getScheduledTrips(dbUri string, tripConfigs []TripConfig, timeLocation *time.Location, cacheHandle *Cached[TripsMap]) (*TripsMap, error) {
 	cacheHandle.Lock()
 	defer cacheHandle.Unlock()
 	if trips := cacheHandle.Get(); trips != nil {
@@ -269,7 +275,7 @@ func getScheduledTrips(dbUri string, tripConfigs []TripConfig, cacheHandle *Cach
 	if err != nil {
 		return nil, err
 	}
-	currentLocalTime := time.Now()
+	currentLocalTime := time.Now().In(timeLocation)
 	offsetTime := currentLocalTime.Add(-cutoffTimeDuration)
 	today := time.Date(offsetTime.Year(), offsetTime.Month(), offsetTime.Day(), 0, 0, 0, 0, offsetTime.Location())
 	tomorrow := today.Add(time.Duration(24) * time.Hour)
@@ -457,7 +463,7 @@ func getTripUpdates(gtfsRtUrl string, tripConfigs []TripConfig, cacheHandle *Cac
 		tripUpdate := entity.GetTripUpdate()
 		if tripUpdate != nil {
 			for _, tripConfig := range tripConfigs {
-				if tripUpdate.Trip.GetRouteId() == tripConfig.RouteID {
+				if tripUpdate.Trip.GetRouteId() == tripConfig.RouteID && tripUpdate.Trip.GetDirectionId() == uint32(tripConfig.DirectionID) {
 					tripUpdates = append(tripUpdates, tripUpdate)
 					break
 				}

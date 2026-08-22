@@ -6,5 +6,6 @@ services:
     ports:
       - "8080:8080"
     volumes:
+      - ./data:/root/data
       - ./static:/root/static:ro
       - ./config.json:/root/config.json:ro

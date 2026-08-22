@@ -39,7 +39,7 @@
 	</div>
 </body>
 <script>
-const TRACKER_TEXT_ROUTE = "/tracker_text"
+const TRACKER_TEXT_ROUTE = "/tracker_text?num_trips_on_screen=3"
 async function updateTrackerText() {
   const response = await fetch(TRACKER_TEXT_ROUTE)
   const responseText = await response.text()

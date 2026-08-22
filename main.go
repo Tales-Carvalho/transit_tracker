@@ -9,6 +9,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -41,6 +42,15 @@ type TrackerConfig struct {
 	MinimumTimeLeftMinutes            int          `json:"min_time_left_minutes"`
 	WalkingTimeFromArrivalStopMinutes int          `json:"walk_time_from_arrival_minutes"`
 	TripConfigs                       []TripConfig `json:"trips"`
+}
+
+func (tc *TrackerConfig) overrideFromQueryParams(urlValues url.Values) {
+	if val := urlValues.Get("num_trips_on_screen"); val != "" {
+		valInt, err := strconv.Atoi(val)
+		if err == nil {
+			tc.NumberOfTripsOnScreen = valInt
+		}
+	}
 }
 
 type TripConfig struct {
@@ -102,6 +112,7 @@ func main() {
 		if r.Method != http.MethodGet {
 			return
 		}
+		config.overrideFromQueryParams(r.URL.Query())
 		text, err := getTrackerText(config, timeLocation, &caches)
 		if err != nil {
 			log.Println(err.Error())

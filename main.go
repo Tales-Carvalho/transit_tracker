@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
 	"io"
 	"log"
 	"math"
@@ -18,6 +21,8 @@ import (
 	"time"
 
 	"github.com/MobilityData/gtfs-realtime-bindings/golang/gtfs"
+	"github.com/Tales-Carvalho/transit_tracker/minecraftiafont"
+	"golang.org/x/image/bmp"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -29,7 +34,11 @@ const (
 	temperatureTtl               = time.Duration(5) * time.Minute
 	approximateTimeThreshold     = time.Duration(2) * time.Minute
 	scheduledTripsBackupFilename = "scheduled_trips_backup.json"
+	imageWidth                   = 128
+	imageHeight                  = 32
 )
+
+var fontColor = color.RGBA{R: 255, G: 204, B: 0, A: 255}
 
 type TrackerConfig struct {
 	ServerPort                        int          `json:"server_port"`
@@ -129,6 +138,29 @@ func main() {
 		w.Header().Add("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, text)
+	})
+
+	mux.HandleFunc("/tracker_image", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			return
+		}
+		config.overrideFromQueryParams(r.URL.Query())
+		text, err := getTrackerText(&appContext)
+		if err != nil {
+			log.Println(err.Error())
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(err.Error()))
+			return
+		}
+		img := image.NewRGBA(image.Rect(0, 0, imageWidth, imageHeight))
+		draw.Draw(img, img.Bounds(), &image.Uniform{C: color.Black}, image.Point{X: 0, Y: 0}, draw.Src)
+		for i, line := range strings.Split(text, "\n") {
+			minecraftiafont.Font.DrawString(img, 0, i*minecraftiafont.Font.GetHeight(), line, fontColor)
+		}
+		w.Header().Add("Content-Type", "image/bmp")
+		if err = bmp.Encode(w, img); err != nil {
+			log.Println(err)
+		}
 	})
 
 	log.Println("Server open in port", config.ServerPort)
